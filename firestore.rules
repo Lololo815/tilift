@@ -1,0 +1,108 @@
+rules_version = '2';
+
+// Règles de sécurité de Tilift.
+// - Chaque membre lit et écrit seulement ses propres données (profil, programmes, séances, mesures).
+// - L'administrateur (config/admin) voit la liste des comptes, les idées et les statistiques,
+//   jamais les séances, les mesures ni le profil des membres.
+// - Un compte bloqué peut lire et effacer ses données, mais plus rien enregistrer.
+// - Aucun email n'est écrit dans ces règles : l'administrateur est le premier compte qui le réclame.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me(uid) { return signedIn() && request.auth.uid == uid; }
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/config/admin)
+        && get(/databases/$(database)/documents/config/admin).data.uid == request.auth.uid;
+    }
+    // Le membre a une fiche compte et n'est pas bloqué (une fiche absente = refus).
+    function canWrite(uid) {
+      return get(/databases/$(database)/documents/comptes/$(uid)).data.get('bloque', false) != true;
+    }
+    function onlyKeys(keys) { return request.resource.data.keys().hasOnly(keys); }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function str(v, max) { return v is string && v.size() <= max; }
+
+    // Administrateur : le premier compte qui le réclame, ensuite plus personne ne peut le changer.
+    match /config/admin {
+      allow get: if signedIn();
+      allow create: if signedIn() && onlyKeys(['uid', 'date']) && request.resource.data.uid == request.auth.uid;
+    }
+
+    // Portes du bouton « Accès coach » : l'identifiant est un PBKDF2 du code, impossible à deviner.
+    // Lecture d'une porte précise permise à tous ; liste et écriture réservées à l'administrateur.
+    match /portes/{id} {
+      allow get: if id.matches('^[0-9a-f]{64}$');
+      allow list, delete: if isAdmin();
+      allow create, update: if isAdmin() && id.matches('^[0-9a-f]{64}$') && onlyKeys(['e', 'date'])
+        && request.resource.data.e == request.auth.token.email;
+    }
+
+    // Fiche compte visible par l'administrateur.
+    match /comptes/{uid} {
+      allow get: if me(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if me(uid)
+        && onlyKeys(['pseudo', 'email', 'date', 'actif', 'objectif', 'niveau', 'sport'])
+        && request.resource.data.email == request.auth.token.email
+        && str(request.resource.data.pseudo, 40)
+        && !exists(/databases/$(database)/documents/bannis/$(request.auth.token.email));
+      allow update: if (me(uid) && resource.data.get('bloque', false) != true
+                         && changedOnly(['pseudo', 'actif', 'objectif', 'niveau', 'sport'])
+                         && str(request.resource.data.pseudo, 40))
+                    || (isAdmin() && changedOnly(['bloque', 'supprime']));
+      allow delete: if me(uid);
+    }
+
+    // Emails exclus après une suppression par l'administrateur.
+    match /bannis/{email} {
+      allow read, write: if isAdmin();
+    }
+
+    // Données privées du membre.
+    match /users/{uid} {
+      allow read, delete: if me(uid);
+      allow create, update: if me(uid) && canWrite(uid);
+      match /{col}/{id} {
+        allow read, delete: if me(uid);
+        allow create, update: if me(uid) && col in ['programmes', 'seances', 'mesures'] && canWrite(uid);
+      }
+    }
+
+    // Boîte à idées : le membre envoie, l'administrateur lit et retire. Le membre peut effacer les siennes.
+    match /idees/{id} {
+      allow create: if signedIn() && canWrite(request.auth.uid)
+        && onlyKeys(['uid', 'pseudo', 'type', 'texte', 'page', 'date'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.type in ['idee', 'bug', 'question']
+        && str(request.resource.data.texte, 2000) && str(request.resource.data.pseudo, 40) && str(request.resource.data.page, 200);
+      allow read, delete: if (signedIn() && resource.data.uid == request.auth.uid) || isAdmin();
+    }
+
+    // Compteurs anonymes : chaque écriture ajoute exactement 1.
+    match /stats/{name} {
+      function validStat() {
+        return name.matches('^(seances|prog_auto|prog_zero|sem_[0-9]{4}-[0-9]{2}-[0-9]{2}|ex_[A-Za-z0-9_-]{1,40}|modele_[A-Za-z0-9_-]{1,40})$')
+          && onlyKeys(['n']);
+      }
+      allow read: if isAdmin();
+      allow create: if signedIn() && validStat() && request.resource.data.n == 1;
+      allow update: if signedIn() && validStat() && request.resource.data.n == resource.data.n + 1;
+    }
+
+    // Contenu public géré par l'administrateur.
+    match /annonces/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /modeles/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /exos/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+  }
+}

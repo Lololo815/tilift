@@ -1,0 +1,5 @@
+README.md
+firebase.json
+firestore.rules
+.firebaserc
+*.log
